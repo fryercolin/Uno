@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scene harness</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #111; font: 12px/1.3 system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #bar { position: fixed; left: 6px; top: 6px; max-width: 190px; display: flex; flex-wrap: wrap; gap: 4px; }
+  #bar button, #bar select { font: inherit; padding: 3px 6px; border: 1px solid #0006; border-radius: 5px; background: #fffc; color: #222; }
+  .plate { position: fixed; transform: translate(-50%, -100%); padding: 3px 9px; border-radius: 9px; background: #000a; color: #fff; white-space: nowrap; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="plates"></div>
+<div id="bar"></div>
+<script type="module">
+// ?theme=island&seats=4&quality=high&seed=1&hand=25&auto=1&ui=0&mode=menu&reduced=1&rules=all
+import '@fontsource/bowlby-one/latin-400.css';
+import { AVATARS, THEME_IDS } from '@shared/cards.js';
+import { applyAction, createGame, getView, redactEvent } from '@shared/engine.js';
+import { chooseBotAction } from '@shared/bots.js';
+import { createScene } from './src/scene/index.js';
+
+const q = new URLSearchParams(location.search);
+const YOU = 'you';
+const ALL_RULES = { stacking: true, jumpIn: true, sevenZero: true, drawUntilPlayable: false };
+
+function seeded(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let x = Math.imul(s ^ (s >>> 15), 1 | s);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+let rng = seeded(Number(q.get('seed') ?? 1));
+let count = Number(q.get('seats') ?? 4);
+let auto = q.get('auto') !== '0';
+let state = null;
+let timer = 0;
+
+const scene = createScene({
+  canvas: document.getElementById('scene'),
+  themeId: q.get('theme') ?? 'island',
+  quality: q.get('quality') ?? 'high',
+  reducedMotion: q.has('reduced'),
+  onCard: (id) => { log.push(['card', id]); tryPlay(id); },
+  onDeck: () => { log.push(['deck']); act(YOU, { type: 'draw' }); },
+  onSeat: (id) => log.push(['seat', id]),
+});
+const log = [];
+const cues = [];
+scene.onCue((name) => cues.push(name));
+
+const view = () => getView(state, YOU);
+const push = (events) => scene.sync(view(), events.map((e) => redactEvent(e, YOU)).filter(Boolean));
+
+function act(playerId, action) {
+  try {
+    push(applyAction(state, playerId, action));
+    return true;
+  } catch (error) {
+    if (!error.code) throw error;
+    return false;
+  }
+}
+
+function tryPlay(cardId) {
+  const option = view().legal.plays[cardId];
+  if (!option) return;
+  act(YOU, { type: 'play', cardId, suit: 'tide', targetId: state.players[1].id });
+}
+
+function seat() {
+  const seats = Array.from({ length: count }, (_, i) => ({ id: i ? `p${i}` : YOU, avatar: AVATARS[(i + 3) % AVATARS.length] }));
+  scene.setSeats(seats, YOU);
+  return seats;
+}
+
+function deal() {
+  const game = createGame({ players: seat(), rules: q.get('rules') === 'none' ? {} : ALL_RULES, rng });
+  state = game.state;
+  const extra = Number(q.get('hand') ?? 7) - 7;
+  if (extra > 0) state.players[0].hand.push(...state.drawPile.splice(0, extra));
+  if (extra < 0) state.players[0].hand.length = 7 + extra;
+  push(game.events);
+}
+
+function step() {
+  if (state.phase === 'over') return deal();
+  const id = state.players[state.current].id;
+  act(id, chooseBotAction(getView(state, id), 'normal', rng));
+}
+
+function setAuto(on) {
+  auto = on;
+  clearInterval(timer);
+  if (auto) timer = setInterval(step, 1100);
+}
+
+const other = () => state.players[1].id;
+const triggers = {
+  deal,
+  step,
+  auto: () => setAuto(!auto),
+  'giant hand': () => { state.players[0].hand.push(...state.drawPile.splice(0, 18)); push([]); },
+  'draw 1': () => { const cards = state.drawPile.splice(0, 1); state.players[0].hand.push(...cards); push([{ type: 'draw', playerId: YOU, count: 1, reason: 'turn', cards }]); },
+  'take 4': () => { const cards = state.drawPile.splice(0, 4); state.players[0].hand.push(...cards); push([{ type: 'draw', playerId: YOU, count: 4, reason: 'effect', cards }, { type: 'skip', playerId: YOU }]); },
+  'they take 6': () => { const cards = state.drawPile.splice(0, 6); state.players[1].hand.push(...cards); push([{ type: 'draw', playerId: other(), count: 6, reason: 'stack', cards }]); },
+  skip: () => push([{ type: 'skip', playerId: other() }]),
+  flip: () => { state.direction *= -1; push([{ type: 'flip', direction: state.direction }]); },
+  stack: () => { state.pendingDraw += 2; push([{ type: 'stack', amount: state.pendingDraw }]); },
+  swap: () => { [state.players[0].hand, state.players[1].hand] = [state.players[1].hand, state.players[0].hand]; push([{ type: 'swap', a: YOU, b: other() }]); },
+  rotate: () => {
+    const hands = state.players.map((p) => p.hand);
+    hands.forEach((hand, i) => { state.players[(i + state.direction + count) % count].hand = hand; });
+    push([{ type: 'rotate', direction: state.direction }]);
+  },
+  reshuffle: () => { state.drawPile.push(...state.discard.splice(0, state.discard.length - 1)); push([{ type: 'reshuffle' }]); },
+  call: () => push([{ type: 'call', playerId: other() }]),
+  catch: () => push([{ type: 'catch', playerId: YOU, targetId: other() }]),
+  win: () => push([{ type: 'win', playerId: other(), points: 87 }]),
+  target: () => scene.setTargeting(state.players.slice(1).map((p) => p.id)),
+  'target off': () => scene.setTargeting(null),
+  menu: () => scene.setMode('menu'),
+  table: () => scene.setMode('table'),
+};
+
+const bar = document.getElementById('bar');
+const chooser = (options, value, pick) => {
+  const select = document.createElement('select');
+  select.append(...options.map((o) => new Option(o, o, o === value, o === value)));
+  select.onchange = () => pick(select.value);
+  bar.append(select);
+};
+chooser(THEME_IDS, q.get('theme') ?? 'island', (id) => scene.setTheme(id));
+chooser(['low', 'medium', 'high'], q.get('quality') ?? 'high', (id) => scene.setQuality(id));
+chooser(['2', '3', '4', '5', '6'], String(count), (n) => { count = Number(n); deal(); });
+for (const [name, run] of Object.entries(triggers)) {
+  bar.append(Object.assign(document.createElement('button'), { textContent: name, onclick: run }));
+}
+bar.hidden = q.get('ui') === '0';
+if (bar.hidden) bar.style.display = 'none';
+
+const plates = document.getElementById('plates');
+scene.onLayout((map) => {
+  plates.replaceChildren(...[...map].filter(([, at]) => at.visible).map(([id, at]) => {
+    const plate = Object.assign(document.createElement('div'), { className: 'plate', textContent: `${id} · ${state?.players.find((p) => p.id === id)?.hand.length ?? ''}` });
+    plate.style.left = `${at.x}px`;
+    plate.style.top = `${at.y}px`;
+    return plate;
+  }));
+});
+
+window.__dev = { scene, triggers, act, step, setAuto, view, log, cues, get state() { return state; } };
+if (q.get('mode') !== 'menu') {
+  scene.setMode('table');
+  deal();
+  setAuto(auto);
+}
+</script>
+</body>
+</html>

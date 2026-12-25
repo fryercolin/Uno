@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Theme and avatar viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; font: 13px/1.4 system-ui, sans-serif; color: #fff; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #bar { position: fixed; left: 8px; top: 8px; right: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  #bar.hidden { display: none; }
+  select, button { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid #0006; background: #fffd; color: #222; }
+  #info { background: #0009; padding: 4px 8px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="bar">
+  <select id="theme" aria-label="Theme"></select>
+  <select id="view" aria-label="View"><option>default</option><option>orbit</option><option>line</option></select>
+  <select id="quality" aria-label="Quality"><option>high</option><option>medium</option><option>low</option></select>
+  <select id="emote" aria-label="Emote"></select>
+  <button id="play">React</button>
+  <button id="turn">Next turn</button>
+  <span id="info"></span>
+</div>
+<script type="module">
+// ?theme=island&view=default|orbit|line&angle=30&height=6&quality=high&seats=6&ui=0&manual=1
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { THEMES } from './src/scene/themes/index.js';
+import { buildAvatar } from './src/scene/avatars.js';
+import { AVATARS, EMOTES, SUITS } from '@shared/cards.js';
+
+const q = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const state = {
+  theme: q.get('theme') ?? 'island', view: q.get('view') ?? 'default', quality: q.get('quality') ?? 'high',
+  angle: Number(q.get('angle') ?? 0), height: Number(q.get('height') ?? 5), seats: Number(q.get('seats') ?? 6),
+  turn: Number(q.get('turn') ?? -1), first: Number(q.get('first') ?? 0),
+};
+
+const renderer = new THREE.WebGLRenderer({ canvas: $('c'), antialias: false, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.info.autoReset = false;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 400);
+let composer; let bloom;
+let theme; let avatars = []; let cards;
+
+function buildCards() {
+  const g = new THREE.Group();
+  const geo = new THREE.BoxGeometry(0.92, 0.03, 1.34);
+  const inner = new THREE.PlaneGeometry(0.76, 1.18).rotateX(-Math.PI / 2);
+  const spot = new THREE.CircleGeometry(0.26, 32).rotateX(-Math.PI / 2);
+  const white = new THREE.MeshStandardMaterial({ color: 0xfbf7ef, roughness: 0.55 });
+  const put = (x, y, z, ry, css, rx = 0) => {
+    const c = new THREE.Group();
+    const a = new THREE.Mesh(geo, white);
+    const b = new THREE.Mesh(inner, new THREE.MeshStandardMaterial({ color: css, roughness: 0.55 }));
+    const d = new THREE.Mesh(spot, white);
+    b.position.y = 0.017; d.position.y = 0.019;
+    a.castShadow = true; b.receiveShadow = true; a.receiveShadow = true;
+    c.add(a, b, d);
+    c.position.set(x, y, z); c.rotation.set(rx, ry, 0);
+    g.add(c);
+  };
+  const cols = Object.values(SUITS).map((s) => s.color);
+  for (let i = 0; i < 9; i++) put(-0.75, 0.02 + i * 0.033, 0, 0.02 * i, '#262040');
+  put(0.65, 0.02, 0.05, 0.2, cols[0]); put(0.75, 0.05, 0, -0.12, cols[1]);
+  cols.forEach((c, i) => put(-2 + i * 1.3, 0.02, 1.75, 0, c));
+  for (let i = 0; i < 7; i++) put(-2.1 + i * 0.7, 0.75 + i * 0.012, 3.5 - Math.cos((i - 3) * 0.2) * 0.2, (3 - i) * 0.07, cols[i % 4], 0.75);
+  return g;
+}
+
+function setTheme(id, quality = state.quality) {
+  if (theme) { theme.dispose(); scene.remove(theme.group); }
+  Object.assign(state, { theme: id, quality });
+  theme = THEMES[id].build({ quality });
+  scene.add(theme.group);
+  scene.background = theme.background;
+  scene.fog = theme.fog;
+  scene.environment = q.get('env') === '1' ? theme.environment ?? null : null;
+  renderer.toneMappingExposure = theme.exposure;
+  Object.assign(bloom, { strength: theme.bloom.strength, radius: theme.bloom.radius, threshold: theme.bloom.threshold });
+}
+
+function setAvatars() {
+  avatars.forEach((a) => a.dispose());
+  const line = state.view === 'line';
+  const count = line ? AVATARS.length : state.view === 'orbit' ? state.seats : 5;
+  avatars = Array.from({ length: count }, (_, i) => {
+    const a = buildAvatar(AVATARS[(i + state.first) % AVATARS.length]);
+    if (line) a.group.position.set(i < 4 ? -4.1 + i * 2.5 : -2.9 + (i - 4) * 2.5, i < 4 ? 0.7 : 0.04, i < 4 ? -2 : 1.9);
+    else {
+      const deg = state.view === 'orbit' ? (i / count) * 360 : (camera.aspect < 1 ? [-68, -35, 0, 35, 68] : [-96, -50, 0, 50, 96])[i];
+      const ang = deg * Math.PI / 180;
+      a.group.position.set(Math.sin(ang) * 5.6, -1.1, -Math.cos(ang) * 5.6);
+      a.group.rotation.y = -ang * 0.8;
+    }
+    a.setActive(i === state.turn);
+    scene.add(a.group);
+    return a;
+  });
+  cards.visible = !line && q.get('cards') !== '0';
+}
+
+// Mirrors the framing in scene/layout.js and scene/cameraRig.js.
+function placeCamera(t) {
+  const pose = window.dev?.pose; // set from the console or a script for close-ups
+  if (pose) {
+    camera.fov = pose.fov ?? 42;
+    camera.position.set(...pose.pos);
+    camera.lookAt(...pose.look);
+    return camera.updateProjectionMatrix();
+  }
+  const portrait = camera.aspect < 1;
+  camera.fov = portrait ? 60 : 42;
+  if (state.view === 'orbit') {
+    const a = (state.angle + (manual ? 0 : t * 4)) * Math.PI / 180;
+    const r = portrait ? 11.9 : 10.6;
+    camera.position.set(Math.sin(a) * r, state.height, Math.cos(a) * r);
+    camera.lookAt(0, 0.75, 0);
+  } else if (state.view === 'line') {
+    camera.fov = 42;
+    camera.position.set(0, 4.2, 10.4 * Math.max(1, 1.25 / camera.aspect));
+    camera.lookAt(0, 1.25, 0);
+  } else {
+    const pitch = (portrait ? 50 : 37) * Math.PI / 180; const d = portrait ? 14.5 : 10.4;
+    camera.position.set(0, Math.sin(pitch) * d, 0.4 + Math.cos(pitch) * d);
+    camera.lookAt(0, 0, 0.4);
+  }
+  camera.updateProjectionMatrix();
+}
+
+function resize() {
+  const w = innerWidth; const h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  composer?.dispose();
+  const px = renderer.getPixelRatio();
+  composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(w * px, h * px, { type: THREE.HalfFloatType, samples: 4 }));
+  composer.addPass(new RenderPass(scene, camera));
+  const old = bloom;
+  bloom = new UnrealBloomPass(new THREE.Vector2(w, h), old?.strength ?? 0.3, old?.radius ?? 0.5, old?.threshold ?? 0.9);
+  old?.dispose();
+  composer.addPass(bloom);
+  composer.addPass(new OutputPass());
+}
+
+const manual = q.get('manual') === '1';
+let time = 0;
+function frame(dt) {
+  time += dt;
+  theme.update(dt, time);
+  avatars.forEach((a) => a.update(dt, time));
+  placeCamera(time);
+  renderer.info.reset();
+  if (state.quality === 'low') renderer.render(scene, camera); else composer.render(dt);
+}
+
+/** Draw calls and triangles for the theme alone (including shadow passes, excluding avatars, cards and post). */
+function stats() {
+  const hidden = [cards, ...avatars.map((a) => a.group)];
+  const was = hidden.map((o) => o.visible);
+  hidden.forEach((o) => { o.visible = false; });
+  renderer.info.reset();
+  renderer.render(scene, camera);
+  const all = { calls: renderer.info.render.calls, triangles: renderer.info.render.triangles };
+  renderer.shadowMap.enabled = false;
+  renderer.info.reset();
+  renderer.render(scene, camera);
+  const main = { calls: renderer.info.render.calls, triangles: renderer.info.render.triangles };
+  renderer.shadowMap.enabled = true;
+  hidden.forEach((o, i) => { o.visible = was[i]; });
+  frame(0);
+  return { main, withShadows: all };
+}
+
+function avatarStats() {
+  const list = AVATARS.map((id) => {
+    const a = buildAvatar(id);
+    const s = new THREE.Scene();
+    s.add(a.group);
+    a.setActive(true); a.react('laugh');
+    for (let i = 0; i < 20; i++) a.update(0.05, i * 0.05);
+    renderer.info.reset();
+    renderer.render(s, camera);
+    const out = { id, calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, headY: a.headY };
+    a.dispose();
+    return out;
+  });
+  frame(0);
+  return list;
+}
+
+function leak(rounds = 3) {
+  const read = () => ({ ...renderer.info.memory, programs: renderer.info.programs.length });
+  const log = [];
+  for (let r = 0; r < rounds; r++) {
+    for (const id of Object.keys(THEMES)) { setTheme(id); setAvatars(); frame(0.016); }
+    log.push(read());
+  }
+  return log;
+}
+
+window.dev = {
+  pose: null,
+  state, scene, camera, renderer, stats, avatarStats, leak, setTheme, setAvatars, frame,
+  get avatars() { return avatars; }, get theme() { return theme; },
+  shot(patch = {}, seconds = 0, steps = 1) {
+    const before = { ...state };
+    Object.assign(state, patch);
+    if (before.theme !== state.theme || before.quality !== state.quality) setTheme(state.theme, state.quality);
+    setAvatars();
+    if (patch.react) avatars.forEach((a) => a.react(patch.react));
+    for (let i = 0; i < steps; i++) { theme.update(seconds / steps, time += seconds / steps); avatars.forEach((a) => a.update(seconds / steps, time)); }
+    frame(0.016); frame(0.016);
+  },
+};
+
+cards = buildCards();
+scene.add(cards);
+resize();
+setTheme(state.theme);
+setAvatars();
+addEventListener('resize', () => { resize(); if (manual) frame(0); });
+
+for (const id of Object.keys(THEMES)) $('theme').add(new Option(THEMES[id].name, id));
+for (const id of EMOTES) $('emote').add(new Option(id, id));
+$('theme').value = state.theme; $('view').value = state.view; $('quality').value = state.quality;
+$('theme').onchange = (e) => setTheme(e.target.value);
+$('quality').onchange = (e) => setTheme(state.theme, e.target.value);
+$('view').onchange = (e) => { state.view = e.target.value; setAvatars(); };
+$('play').onclick = () => avatars.forEach((a) => a.react($('emote').value));
+$('turn').onclick = () => { state.turn = (state.turn + 1) % avatars.length; avatars.forEach((a, i) => a.setActive(i === state.turn)); };
+if (q.get('ui') === '0') $('bar').classList.add('hidden');
+
+if (manual) { frame(1.7); frame(0.016); }
+else {
+  let last = performance.now(); let n = 0;
+  renderer.setAnimationLoop((now) => {
+    frame(Math.min(0.05, (now - last) / 1000));
+    last = now;
+    if (n++ % 30 === 0) $('info').textContent = `${renderer.info.render.calls} calls, ${(renderer.info.render.triangles / 1000).toFixed(0)}k tris (all passes)`;
+  });
+}
+window.ready = true;
+</script>
+</body>
+</html>

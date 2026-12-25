@@ -1,0 +1,13 @@
+# Render blueprint: https://render.com/docs/blueprint-spec
+# Rooms live in memory, so keep this at exactly ONE instance: friends on different instances could not see each
+# other's rooms. A deploy or restart ends the games in progress.
+services:
+  - type: web
+    name: tumbledeck
+    runtime: docker
+    plan: free # sleeps when nobody is connected; the first visit after that takes about a minute
+    numInstances: 1
+    healthCheckPath: /healthz
+    envVars:
+      - key: CLIENT_IP_HEADER # Render puts the visitor's address first; used to limit connections per visitor
+        value: x-forwarded-for

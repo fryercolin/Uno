@@ -1,0 +1,26 @@
+{
+  "name": "tumbledeck",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "An original 3D online multiplayer color-and-number matching card game.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.js",
+    "build": "vite build",
+    "build:demo": "node scripts/build-demo.js",
+    "start": "node server/index.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "dependencies": {
+    "@fontsource-variable/figtree": "^5.3.1",
+    "@fontsource/bowlby-one": "^5.3.1",
+    "three": "^0.188.0",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}

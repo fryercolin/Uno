@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en" data-theme="island">
+  <head>
+    <meta charset="utf-8" />
+    <title>Tumbledeck UI harness</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; }
+      #backdrop { position: fixed; inset: 0; background: linear-gradient(#8fd3f2, #c9ecf5 55%, #7cc257 56%, #6ab04a); }
+      [data-theme='lounge'] #backdrop { background: linear-gradient(#24131a, #4a2a20 55%, #5a3825 56%, #38211a); }
+      [data-theme='station'] #backdrop { background: linear-gradient(#070a1c, #1a2048 55%, #2b3350 56%, #1d2440); }
+      #backdrop .disc { position: absolute; border-radius: 50%; background: #d8a868; }
+      [data-theme='lounge'] #backdrop .disc { background: #6b2b41; }
+      [data-theme='station'] #backdrop .disc { background: #2f3e73; }
+      #backdrop .card { position: absolute; border-radius: 9%/6%; border: 3px solid #fff8ea; box-sizing: border-box; box-shadow: 0 3px 8px #0005; color: #fff8ea; font: 400 26px 'Bowlby One'; display: grid; place-items: start; padding: 6px; }
+      #backdrop .head { position: absolute; border-radius: 40% 40% 30% 30%; background: #f0812f; box-shadow: inset 0 -20px 0 #0002; }
+      #dev { position: fixed; right: 0; top: 30%; z-index: 99; max-height: 65%; overflow: auto; background: #fff; color: #222; padding: 6px; font: 12px sans-serif; width: 172px; display: grid; gap: 3px; }
+      #dev button { text-align: left; }
+      .bare #dev { display: none; }
+    </style>
+  </head>
+  <body>
+    <div id="backdrop"></div>
+    <div id="ui"></div>
+    <div id="dev"></div>
+    <script type="module">
+      import '@fontsource/bowlby-one/latin-400.css';
+      import '@fontsource-variable/figtree';
+      import '/src/styles.css';
+      import { AVATARS, DEFAULT_RULES, SUITS, buildDeck } from '@shared/cards.js';
+      import { applyAction, createGame, getView } from '@shared/engine.js';
+      import { RoomManager } from '@shared/rooms.js';
+      import { createUI } from '/src/ui/index.js';
+      import { createAudio } from '/src/audio/index.js';
+      import { TableLayout } from '/src/scene/layout.js';
+      import { sortHand } from '/src/scene/handOrder.js';
+
+      const params = new URLSearchParams(location.search);
+      if (params.has('bare')) document.documentElement.classList.add('bare');
+      const options = { theme: params.get('theme') ?? 'island', quality: 'high', reducedMotion: params.has('calm'), music: 0.4, sfx: 0.7, name: params.get('name') ?? 'Robin', avatar: 'fox' };
+      document.documentElement.dataset.theme = options.theme;
+      const audio = createAudio(options);
+      audio.setTheme(options.theme);
+      for (const type of ['pointerdown', 'keydown']) addEventListener(type, () => audio.unlock(), { capture: true });
+
+      const calls = [];
+      const layout = new TableLayout();
+      let live = null;
+      let game = null;
+      let room = null;
+      const say = (name, ...args) => { calls.push([name, ...args]); console.log('on.' + name, ...args); };
+      const ui = createUI({
+        root: document.getElementById('ui'), options, practiceOnly: params.has('practiceOnly'),
+        on: {
+          options: (patch) => {
+            say('options', patch);
+            Object.assign(options, patch);
+            if (patch.theme) { document.documentElement.dataset.theme = patch.theme; audio.setTheme(patch.theme); }
+            if ('music' in patch || 'sfx' in patch) audio.setVolumes(options);
+          },
+          create: () => { say('create'); setTimeout(() => ui.error({ code: 'x', message: 'Harness: no server here.' }), 1500); },
+          join: (code) => { say('join', code); setTimeout(() => ui.error({ code: 'no_room', message: "We couldn't find that table. Check the code and try again." }), 900); },
+          practice: (n, level) => { say('practice', n, level); startLive(n, level); },
+          leave: () => { say('leave'); if (live) live.receive({ t: 'leave' }); else show('menu'); },
+          settings: (patch) => { say('settings', patch); if (live) live.receive({ t: 'settings', ...patch }); else { Object.assign(room.rules, patch.rules); if ('turnSeconds' in patch) room.turnSeconds = patch.turnSeconds; ui.setRoom(room, 'p0'); } },
+          addBot: (level) => { say('addBot', level); if (live) live.receive({ t: 'addBot', level }); else { room.seats.push(seat(room.seats.length, { isBot: true, level })); ui.setRoom(room, 'p0'); } },
+          removeSeat: (playerId) => { say('removeSeat', playerId); if (live) live.receive({ t: 'removeSeat', playerId }); else { room.seats = room.seats.filter((s) => s.id !== playerId); ui.setRoom(room, 'p0'); } },
+          start: () => { say('start'); if (live) live.receive({ t: 'start' }); else show('turn'); },
+          action: (action) => {
+            say('action', action);
+            if (live) return live.receive({ t: 'action', action });
+            if (!game) return;
+            setTimeout(() => { try { const events = applyAction(game, 'p0', action); push(events); } catch (error) { ui.error({ code: error.code, message: error.message }); } }, Number(params.get('lag') ?? 0));
+          },
+          emote: (id) => { say('emote', id); if (live) live.receive({ t: 'emote', id }); else ui.emote('p0', id); },
+          focusCard: (id) => { say('focusCard', id); focused = id; drawTable(); },
+          targeting: (ids) => say('targeting', ids),
+          sound: (name) => audio.play(name),
+        },
+      });
+
+      // ---- a flat stand-in for the 3D table, using the scene's real geometry ----
+      const backdrop = document.getElementById('backdrop');
+      let current = null;
+      let focused = null;
+      function drawTable() {
+        layout.resize(innerWidth, innerHeight);
+        backdrop.replaceChildren();
+        if (!room) return;
+        layout.setSeats(room.seats.map((s) => s.id), room.seats.some((s) => s.id === 'p0') ? 'p0' : live?.you);
+        const add = (cls, style) => { const el = document.createElement('div'); el.className = cls; Object.assign(el.style, style); backdrop.append(el); return el; };
+        const px = (v) => `${v}px`;
+        const v = layout.seatPosition(0);
+        const at = (x, y, z) => layout.toScreen(v.set(x, y, z));
+        const [l, r, t, b] = [at(-4, 0, 0).x, at(4, 0, 0).x, at(0, 0, -4).y, at(0, 0, 4).y];
+        const map = new Map();
+        const heads = layout.seats.map(({ id, angle }) => {
+          const p = layout.seatPosition(angle, v);
+          const [x, z] = [p.x, p.z];
+          const top = at(x, 1.35, z);
+          const base = at(x, -1.1, z);
+          map.set(id, { x: top.x, y: top.y, visible: true });
+          return { top, base };
+        });
+        for (const { top, base } of heads) { const w = (base.y - top.y) * 0.66; add('head', { left: px(top.x - w / 2), top: px(top.y), width: px(w), height: px(base.y - top.y) }); }
+        add('disc', { left: px(l), top: px(t), width: px(r - l), height: px(b - t) });
+        if (current) {
+          for (const [side, colour] of [[-1, '#3a1626'], [1, SUITS[current.top.suit ?? current.suit].color]]) {
+            const x = side * layout.pileGap; const w = 0.46 * layout.pileScale; const h = 0.67 * layout.pileScale;
+            const [a, c] = [at(x - w, 0, -h), at(x + w, 0, h)];
+            add('card', { left: px(a.x), top: px(a.y), width: px(c.x - a.x), height: px(c.y - a.y), background: colour }).textContent = side > 0 ? current.top.value ?? current.top.kind : '';
+          }
+          const hand = sortHand(current.hand);
+          layout.handSlots(hand.length).forEach((s, i) => {
+            const card = hand[i];
+            const up = card.id === focused ? s.cardH * 0.3 : current.legal.plays[card.id] ? s.cardH * 0.085 : 0;
+            const el = add('card', { left: px(s.x - s.cardW / 2), top: px(s.y - s.cardH / 2 - up), width: px(s.cardW), height: px(s.cardH), rotate: `${s.angle}rad`, background: card.suit ? SUITS[card.suit].color : '#46395c' });
+            el.textContent = card.value ?? { plus2: '+2', prism4: '+4', prism: '*', skip: 's', flip: 'f' }[card.kind];
+            el.onclick = () => ui.tryPlay(card.id);
+          });
+        }
+        ui.setLayout(map);
+      }
+      addEventListener('resize', drawTable);
+
+      // ---- states ----
+      const NAMES = ['Robin', 'Maple', 'Bo', 'Christopher Lee', 'Juniper', 'Dot'];
+      const seat = (i, extra) => ({ id: `p${i}`, name: NAMES[i % 6], avatar: AVATARS[i % 8], isBot: false, level: null, connected: true, wins: 0, points: 0, ...extra });
+      const makeRoom = (n, extra) => ({ code: 'KXBT', hostId: 'p0', status: 'lobby', rules: { ...DEFAULT_RULES }, turnSeconds: 30, maxSeats: 6,
+        seats: Array.from({ length: n }, (_, i) => seat(i, i > 1 ? { isBot: true, level: ['easy', 'normal', 'sharp'][i % 3] } : {})), ...extra });
+      const deck = buildDeck();
+      const find = (suit, kind, value = null, copy = 0) => deck.filter((c) => c.suit === suit && c.kind === kind && c.value === value)[copy];
+      const card = (code, copy) => {
+        const [suit, v] = code.split(':');
+        return suit === 'prism' ? find(null, v ? 'prism4' : 'prism', null, copy) : /^\d$/.test(v) ? find(suit, 'num', Number(v), copy) : find(suit, v, null, copy);
+      };
+      const HAND = ['ember:5', 'ember:skip', 'tide:2', 'tide:7', 'dusk:9', 'volt:plus2', 'prism'];
+      let turnEndsAt = null;
+      function play({ n = 4, hand = HAND, top = 'tide:3', turn = 0, seconds = 24, rules = {}, counts = [7, 4, 3, 8, 5, 6], tweak = () => {}, room: patch } = {}) {
+        const all = { ...DEFAULT_RULES, ...rules };
+        room = makeRoom(n, { status: 'playing', rules: all, ...patch });
+        game = createGame({ players: room.seats, rules: all, firstIndex: turn }).state;
+        const held = hand.map((c) => card(c));
+        const topCard = card(top, 1);
+        const rest = buildDeck().filter((c) => !held.some((x) => x.id === c.id) && c.id !== topCard.id);
+        game.players.forEach((p, i) => { p.hand = i === 0 ? held : rest.splice(0, counts[i]); });
+        game.discard = [...rest.splice(0, 12), topCard];
+        game.drawPile = rest;
+        game.suit = topCard.suit ?? 'dusk';
+        tweak(game);
+        turnEndsAt = seconds ? Date.now() + seconds * 1000 : null;
+        push([]);
+      }
+      function push(events) {
+        const view = getView(game, 'p0');
+        current = view;
+        if (view.phase === 'over') { room.status = 'over'; const w = room.seats.find((s) => s.id === view.winnerId); w.wins += 1; w.points += view.points; }
+        ui.setRoom(structuredClone(room), 'p0');
+        ui.setView(view, { turnEndsAt: view.phase === 'over' ? null : turnEndsAt, clockOffset: 0 });
+        ui.events(events, view);
+        drawTable();
+      }
+      function lobby(n, extra, you = 'p0') { game = null; current = null; room = makeRoom(n, extra); ui.setRoom(room, you); drawTable(); }
+      function menu() { live?.close?.(); live = null; game = null; current = null; room = null; ui.setView(null, {}); ui.setRoom(null, 'p0'); drawTable(); for (const sel of ['.sheet-head .icon-btn', '.menu .view-head .icon-btn', '.invite .text-button']) document.querySelector(`#ui ${sel}`)?.click(); }
+      const say2 = (events) => ui.events(events, current);
+      const click = (sel) => document.querySelector(`#ui ${sel}`).click();
+      const over = (host, winner = 1, n = 5) => {
+        play({ n, tweak: (g) => { g.phase = 'over'; g.winnerId = `p${winner}`; g.points = 84; }, room: { hostId: host } });
+        room.seats.forEach((s, i) => { s.points = [212, 296, 40, 118, 0, 77][i]; s.wins = [2, 3, 1, 1, 0, 1][i]; });
+        ui.setRoom(room, 'p0');
+      };
+
+      const STATES = {
+        menu, join: () => { menu(); click('.slab-join'); }, practice: () => { menu(); click('.slab-practice'); },
+        invite: () => { menu(); ui.setJoinCode('KXBT'); },
+        offline: () => { menu(); ui.setStatus('offline'); }, connecting: () => { menu(); ui.setStatus('connecting'); },
+        avatars: () => { menu(); click('.avatar-button'); },
+        options: () => { menu(); click('.menu-foot .btn:nth-child(1)'); }, help: () => { menu(); click('.menu-foot .btn:nth-child(2)'); },
+        lobby1: () => lobby(1), lobby3: () => lobby(3), lobbyFull: () => lobby(6),
+        lobbyGuest: () => lobby(4, { hostId: 'p1', rules: { ...DEFAULT_RULES, stacking: true, jumpIn: true } }),
+        turn: () => play(), wait: () => play({ turn: 1 }), two: () => play({ n: 2 }), three: () => play({ n: 3, turn: 2 }), six: () => play({ n: 6, turn: 3 }),
+        long: () => play({ n: 5, hand: buildDeck().filter((_, i) => i % 6 === 0).map((c) => `${c.suit ?? 'prism'}:${c.value ?? c.kind}`).filter((c) => !c.startsWith('prism')) }),
+        nofit: () => play({ hand: ['ember:5', 'dusk:9', 'volt:1'] }),
+        drawn: () => play({ tweak: (g) => { g.phase = 'drawn'; g.drawnCardId = g.players[0].hand[3].id; } }),
+        call: () => play({ hand: ['tide:7', 'volt:4'] }),
+        vulnerable: () => play({ turn: 1, hand: ['tide:7'], tweak: (g) => { g.players[0].vulnerable = true; } }),
+        catch: () => play({ n: 6, turn: 3, counts: [7, 4, 1, 8, 1, 1], tweak: (g) => { g.players[2].vulnerable = true; g.players[4].called = true; g.players[5].vulnerable = true; } }),
+        suit: () => { play(); ui.tryPlay(card('prism').id); },
+        target: () => { play({ n: 6, rules: { sevenZero: true } }); ui.tryPlay(card('tide:7').id); },
+        stack: () => { play({ top: 'ember:plus2', rules: { stacking: true }, tweak: (g) => { g.pendingDraw = 6; } }); say2([{ type: 'stack', amount: 6 }]); },
+        jump: () => play({ turn: 2, top: 'tide:7', rules: { jumpIn: true } }),
+        away: () => play({ turn: 1, room: { seats: [seat(0), seat(1, { connected: false }), seat(2, { isBot: true, level: 'sharp' }), seat(3)] } }),
+        hurry: () => play({ seconds: 5.4 }), noTimer: () => play({ seconds: 0 }),
+        log: () => { play(); say2([{ type: 'play', playerId: 'p1', card: card('ember:7'), suit: 'ember' }, { type: 'play', playerId: 'p2', card: card('prism:4'), suit: 'dusk' }, { type: 'draw', playerId: 'p3', count: 4, reason: 'effect' }, { type: 'skip', playerId: 'p3' }, { type: 'draw', playerId: 'p0', count: 1, reason: 'turn', cards: [card('tide:2')] }]); click('[aria-controls=game-log]'); },
+        emotes: () => { play(); click('.tools .tool:last-child'); ui.emote('p1', 'laugh'); ui.emote('p2', 'clap'); ui.emote('p3', 'wave'); ui.emote('p0', 'gasp'); },
+        skipped: () => { play({ turn: 1 }); say2([{ type: 'skip', playerId: 'p0' }]); }, flipped: () => { play(); say2([{ type: 'flip', direction: -1 }]); },
+        caught: () => { play(); say2([{ type: 'catch', playerId: 'p1', targetId: 'p2' }, { type: 'draw', playerId: 'p2', count: 2, reason: 'caught' }]); },
+        jumpedIn: () => { play(); say2([{ type: 'play', playerId: 'p2', card: card('ember:7'), suit: 'ember', jumpIn: true }]); },
+        leave: () => { play(); click('.tools .tool:first-child'); }, gameOptions: () => { play(); click('.tools .tool:nth-child(2)'); },
+        tip: () => { play(); dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' })); },
+        overHost: () => over('p0', 0), overGuest: () => over('p1', 3), overSix: () => over('p0', 1, 6), overTable: () => { over('p0'); setTimeout(() => click('.round-actions .btn:nth-child(2)'), 100); },
+        reconnect: () => { play(); ui.setStatus('offline'); setTimeout(() => ui.setStatus('connecting'), 900); }, online: () => ui.setStatus('online'),
+        error: () => { play(); ui.error({ code: 'no_room', message: "We couldn't find that table. Check the code and try again." }); },
+        hint: () => { play(); ui.tryPlay(card('dusk:9').id); },
+        live: () => startLive(3, 'normal'), music: () => audio.unlock(),
+      };
+      function show(name) {
+        if (name !== 'online' && name !== 'reconnect' && name !== 'offline' && name !== 'connecting') ui.setStatus('online');
+        if (name !== 'online') menu();
+        STATES[name]();
+      }
+
+      // ---- a real room with bots, running in the page ----
+      function startLive(n, level) {
+        const manager = new RoomManager(params.has('fast') ? { botDelay: [15, 40] } : {});
+        live = { you: null };
+        const conn = manager.connect((raw) => queueMicrotask(() => {
+          const m = structuredClone(raw);
+          if (m.t === 'welcome') live.you = m.playerId;
+          if (m.t === 'room') { room = m.room; ui.setRoom(room, live.you); drawTable(); }
+          if (m.t === 'game') { current = m.view; ui.setView(m.view, { turnEndsAt: m.turnEndsAt, clockOffset: m.serverNow - Date.now() }); ui.events(m.events, m.view); drawTable(); }
+          if (m.t === 'emote') ui.emote(m.playerId, m.id);
+          if (m.t === 'error') ui.error(m);
+          if (m.t === 'left') menu();
+        }));
+        Object.assign(live, { receive: (m) => conn.receive(m), close: () => { conn.close(); manager.dispose(); } });
+        live.receive({ t: 'hello', name: options.name, avatar: options.avatar });
+        live.receive({ t: 'create' });
+        for (let i = 0; i < n; i++) live.receive({ t: 'addBot', level });
+      }
+
+      for (const name of Object.keys(STATES)) {
+        const b = document.createElement('button');
+        b.textContent = name;
+        b.onclick = () => show(name);
+        document.getElementById('dev').append(b);
+      }
+      window.__ui = { ui, show, calls, options, audio, layout, get view() { return current; }, get room() { return room; }, get live() { return live; } };
+      await document.fonts.ready;
+      show(params.get('state') ?? 'menu');
+    </script>
+  </body>
+</html>

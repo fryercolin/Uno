@@ -1,0 +1,35 @@
+# Fly.io config. First time: fly launch --copy-config --ha=false
+# Rooms live in memory, so run exactly ONE machine: friends on different machines could not see each other's rooms.
+# Fly creates two by default, so deploy with `fly deploy --ha=false` and check with `fly scale count 1`.
+# A deploy or restart ends the games in progress.
+app = "tumbledeck" # app names are global: pick your own
+primary_region = "iad" # pick the region closest to your players
+
+[build]
+
+[env]
+  PORT = "8080"
+  CLIENT_IP_HEADER = "fly-client-ip" # set by Fly's proxy; used to limit connections per visitor
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop" # only when nobody is connected
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 900
+    hard_limit = 1100
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/healthz"
+    interval = "30s"
+    timeout = "3s"
+    grace_period = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
